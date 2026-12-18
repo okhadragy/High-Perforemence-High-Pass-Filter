@@ -1,178 +1,232 @@
-# Parallel Image Convolution
+# Parallel High-Pass Filter (2D Image Convolution)
 
-Applies a convolution kernel to a grayscale image and compares three implementations:
+Applies a high-pass (or custom odd-sized) 2D convolution kernel to a grayscale image using three independent modules:
 
-- **Sequential**: a single thread, used as the baseline
-- **OpenMP**: shared-memory parallelism with 4 threads, tested under 9 scheduling strategies
-- **MPI**: distributed-memory parallelism across multiple processes
+- **Sequential** (`seq`): single-threaded baseline
+- **OpenMP** (`omp`): shared-memory parallelism with dynamic thread count across 9 scheduling strategies
+- **MPI** (`mpi`): distributed-memory parallelism using row-strip partitioning with overlapping halo rows (`MPI_Scatterv` + `MPI_Gatherv`)
 
-For each implementation the program reports the average execution time, speedup, and efficiency. It also checks that each parallel output is identical to the sequential one and saves every output image.
+You can run any single module on its own or run all three back-to-back (`--mode all`) to compare execution time, speedup, efficiency, and pixel-for-pixel accuracy against the sequential baseline.
+
+---
 
 ## How It Works
 
-**Sequential / OpenMP**
-The image is copied into a zero-padded buffer so the kernel can run over the borders without bounds checks. Each output pixel is the weighted sum of its neighbourhood, clamped to the range 0–255. The OpenMP version runs the same function with `#pragma omp parallel for collapse(2) schedule(runtime)`, which lets the schedule be changed at runtime with `omp_set_schedule`.
+Each implementation lives in its own module and runs independently: when invoked, it receives the input image and kernel, starts its own timer, computes the filtered output, and finishes before the next module starts.
 
-Schedules tested:
+### Sequential (`src/seq_filter.cpp`)
+Copies the grayscale image into a zero-padded 1D buffer (`height + 2*radius` × `width + 2*radius`) so the convolution loops run without bounds checks. Each output pixel is the weighted neighborhood sum clamped to `0–255`.
 
-| Type    | Chunk sizes          |
-|---------|----------------------|
-| static  | default, 4, 16       |
-| dynamic | 1, 4, 16             |
-| guided  | 1, 4, 16             |
+### OpenMP (`src/omp_filter.cpp`)
+Uses `#pragma omp parallel for collapse(2) schedule(runtime)` over the 2D pixel grid with a dynamic thread count (CLI `--threads`, `OMP_NUM_THREADS`, or hardware core count via `omp_get_max_threads()`). Benchmarks 9 runtime schedules:
 
-**MPI**
-Process 0 loads the image and kernel, then broadcasts both to every process. The image's pixels are split evenly between the processes, and each process filters its own range, padding with zeros at the image borders. Process 0 collects the results with `MPI_Gatherv`. The time recorded for each run is that of the slowest process.
+| Type    | Chunk sizes    |
+|---------|----------------|
+| static  | default, 4, 16 |
+| dynamic | 1, 4, 16       |
+| guided  | 1, 4, 16       |
+
+### MPI (`src/mpi_filter.cpp`)
+Rank 0 loads the image and kernel from disk. When the MPI module starts, its timer (`MPI_Barrier` + `MPI_Wtime` + `MPI_Reduce` with `MPI_MAX`) measures the entire distributed pipeline:
+1. Broadcasts image dimensions and kernel (`MPI_Bcast`) — **not** the image pixels.
+2. Partitions rows evenly across processes (handling `height % numProcesses != 0`) and distributes each rank's owned strip plus `radius = kernelSize / 2` overlapping top/bottom halo rows via `MPI_Scatterv`.
+3. Each rank computes 2D convolution locally on its owned rows using zero padding at image borders.
+4. Collects all owned output strips onto Rank 0 via `MPI_Gatherv`.
+
+---
 
 ## Requirements
 
-- A C++17 compiler (g++ 11+ recommended)
+- C++17 compiler (`g++` 11+ recommended)
 - OpenMP
-- An MPI implementation (Open MPI or MPICH)
+- MPI implementation (Open MPI or MPICH)
 - OpenCV 4
+- `make` and `pkg-config`
 
 On Ubuntu / Debian:
 
 ```bash
-sudo apt install build-essential libopencv-dev openmpi-bin libopenmpi-dev
+sudo apt install build-essential libopencv-dev openmpi-bin libopenmpi-dev pkg-config
 ```
+
+---
 
 ## Build
 
-```bash
-mpicxx -std=c++17 -fopenmp main.cpp -o main `pkg-config --cflags --libs opencv4`
-```
-
-## Run
+Using the provided `Makefile`:
 
 ```bash
-mpirun -np 4 ./main [image] [kernel.txt]
+make
 ```
 
-Both arguments are optional and can be given in any order. An argument ending in `.txt` is read as the kernel file; any other argument is read as the image.
+To clean build artifacts:
 
-| Command                                     | Image              | Kernel             |
-|---------------------------------------------|--------------------|--------------------|
-| `mpirun -np 4 ./main`                       | `dataset/lena.png` | Default Laplacian  |
-| `mpirun -np 4 ./main kernel.txt`            | `dataset/lena.png` | From file          |
-| `mpirun -np 4 ./main photo.jpg`             | `photo.jpg`        | Default Laplacian  |
-| `mpirun -np 4 ./main photo.jpg kernel.txt`  | `photo.jpg`        | From file          |
+```bash
+make clean
+```
 
-Images in colour are converted to grayscale when they are loaded. You can keep your own test images in `dataset/` and pass them in, for example `./main dataset/peppers.png`.
+Or compile manually:
+
+```bash
+mpicxx -std=c++17 -O2 -Wall -Wextra -fopenmp -Iinclude src/*.cpp -o main `pkg-config --cflags --libs opencv4`
+```
+
+---
+
+## CLI Arguments & Running Modes
+
+```bash
+./main [OPTIONS] [image] [kernel.txt]
+```
+
+### Options
+
+| Flag | Long Flag | Default | Description |
+|------|-----------|---------|-------------|
+| `-m` | `--mode <mode>` | `all` | Processing mode: `seq`, `omp`, `mpi`, or `all` |
+| `-t` | `--threads <N>` | `OMP_NUM_THREADS` or CPU cores | Number of OpenMP threads (positive integer) |
+| `-r` | `--runs <N>` | `100` | Number of benchmark repetitions averaged per measurement |
+| `-k` | `--kernel <default\|file>` | `default` | Use built-in `3×3` Laplacian (`default`) or load a custom odd-sized kernel from a `.txt` file |
+| `-p` | `--offset <N>` | `128` (if kernel sum = 0) else `0` | Brightness offset added before clamping to `[0, 255]` (keeps high-pass flat regions mid-gray) |
+| `-a` | `--all-images` | off | Run on all images in `dataset/` and report per-image + total time |
+| `-d` | `--dataset <dir>` | `dataset` | Run on all images in `<dir>` and report per-image + total time |
+| `-o` | `--excel <path>` | `<run_dir>/metrics.xlsx` | Output Excel (`.xlsx`) workbook path (falls back to `<run_dir>/metrics.xlsx` if locked) |
+| `-h` | `--help` | — | Print usage help and exit |
+
+### Positional Arguments (Optional, Any Order)
+
+- **`image`**: Path to the input image (default: `dataset/lena.png`). Color images are automatically converted to grayscale on load.
+- **`kernel.txt`**: Any argument ending in `.txt` is loaded as an odd-sized kernel file (default: `3×3` Laplacian high-pass kernel).
+
+### Running Modes
+
+> **Note:** `seq` and `omp` do not initialize MPI and should be run directly (`./main`). Use `mpirun -np <P>` for `mpi` and `all` modes.
+
+#### 1. Combined Mode (`all` — default)
+Runs Sequential → OpenMP → MPI one after another, compares parallel outputs pixel-for-pixel against Sequential, and prints Speedup and Efficiency:
+
+```bash
+mpirun -np 4 ./main
+mpirun -np 4 ./main --mode all --threads 4 --kernel Kernel.txt dataset/lena.png
+mpirun -np 4 ./main -m all -t 4 -k default -r 50 dataset/lena.png
+```
+
+#### 2. Sequential Only (`seq`)
+```bash
+./main --mode seq
+./main -m seq dataset/lena.png Kernel.txt
+```
+
+#### 3. OpenMP Only (`omp`)
+```bash
+./main --mode omp                                   # Uses OMP_NUM_THREADS or CPU cores
+./main --mode omp --threads 8 dataset/lena.png      # Explicit 8 threads
+OMP_NUM_THREADS=4 ./main -m omp Kernel.txt          # Via environment variable
+```
+
+#### 4. MPI Only (`mpi`)
+```bash
+mpirun -np 4 ./main --mode mpi
+mpirun -np 8 ./main -m mpi dataset/lena.png Kernel.txt
+```
+
+#### 5. All Images in Dataset (`--all-images` / `--dataset <dir>`)
+Runs the chosen mode (`seq`, `omp`, `mpi`, or `all`) across every image in the folder, prints per-image timings followed by a `TOTAL (N images)` summary table, saves outputs into `output/<image_name>/`, and writes both per-image and total rows to the Excel file:
+
+```bash
+mpirun -np 4 ./main --all-images
+mpirun -np 4 ./main --mode all --threads 4 --dataset dataset Kernel.txt
+./main --mode omp --threads 8 --all-images --excel output/omp_dataset.xlsx
+```
+
+---
 
 ## Kernel File Format
 
-The first line is the kernel size, which must be odd. The rows of coefficients follow, separated by spaces.
+The first line is the odd kernel size `k` (`3`, `5`, `7`, ...), followed by `k × k` integer weights separated by whitespace. Example ([Kernel.txt](Kernel.txt)):
 
-```
-3
--1 -1 -1
--1  9 -1
--1 -1 -1
+```text
+5
+0  0 -1  0  0
+0 -1 -2 -1  0
+-1 -2 16 -2 -1
+0 -1 -2 -1  0
+0  0 -1  0  0
 ```
 
-If no kernel file is given, the default is the Laplacian edge-detection kernel:
+If no `.txt` kernel file is provided, the default `3×3` Laplacian high-pass kernel is used:
 
-```
+```text
 3
  0 -1  0
 -1  4 -1
  0 -1  0
 ```
 
-More examples:
+---
 
-```
-5             (box blur, 5x5)
-1 1 1 1 1
-1 1 1 1 1
-1 1 1 1 1
-1 1 1 1 1
-1 1 1 1 1
-```
+## Output & Metrics
 
-```
-3             (emboss)
--2 -1 0
--1  1 1
- 0  1 2
-```
+The program prints a results table to stdout:
 
-## Output
+```text
+Image: dataset/lena.png (512x512) | Kernel: 3x3 | Mode: all | Runs averaged: 100
 
-The program prints a results table to the console:
-
-```
-Image: dataset/lena.png (512x512) | Kernel: 3x3 | Runs averaged: 100
-
-Method      Schedule     Workers   Time (ms)   Speedup  Efficiency   Match
---------------------------------------------------------------------------
-Sequential  -                  1       9.262      1.00      100.0%     yes
-OpenMP      static             4       2.955      3.13       78.4%     yes
+Method      Schedule     Workers  Mean (ms)  Median (ms)   Speedup  Efficiency   Match
+--------------------------------------------------------------------------------------
+Sequential  -                  1      9.350        9.262      1.00      100.0%     yes
+OpenMP      static             4      3.010        2.955      3.13       78.4%     yes
 ...
-MPI         -                  4       3.304      2.80       70.1%     yes
+MPI         -                  4      3.410        3.304      2.80       70.1%     yes
 ```
 
-The images are written to an `output/` folder, which the program creates if it doesn't exist:
+- **Mean (ms) & Median (ms):** Average and median wall-clock time across `--runs` timed repetitions (after 1 untimed warmup run)
+- **Speedup:** `Sequential Median / Parallel Median` in the console table (Excel exports both `Speedup (Mean)` and `Speedup (Median)`)
+- **Efficiency:** `(Speedup / Workers) × 100%` (shown as `-` in standalone `omp`/`mpi` modes)
+- **Match:** Whether the output matches Sequential pixel-for-pixel (shown as `-` in standalone `omp`/`mpi` modes)
 
-```
+Every run writes its outputs into a unique timestamped folder inside `output/` (so new runs never overwrite previous runs):
+
+```text
 output/
-├── sequential.png
-├── openmp_static.png
-├── openmp_static_4.png
-├── ...
-├── openmp_guided_16.png
-└── mpi.png
+└── run_20261211_222615_all_5x5_t4_p4/
+    ├── metrics.xlsx            # Excel workbook with all recorded metrics (or --excel path)
+    ├── sequential.png          # Written in seq / all modes (under <image>/ for --all-images)
+    ├── openmp_static.png       # Written in omp / all modes
+    ├── openmp_static_4.png
+    ├── ...
+    ├── openmp_guided_16.png
+    └── mpi.png                 # Written in mpi / all modes
 ```
 
-### Metrics
+`metrics.xlsx` contains a `Metrics` sheet with columns: `Image`, `Width`, `Height`, `Kernel`, `Runs`, `Method`, `Schedule`, `Workers`, `Mean (ms)`, `Median (ms)`, `Speedup (Mean)`, `Speedup (Median)`, `Efficiency (%)`, and `Match` (generated in pure C++ with no extra Excel libraries required).
 
-- **Time:** the average over 100 runs, in milliseconds
-- **Speedup:** sequential time ÷ parallel time
-- **Efficiency:** speedup ÷ number of workers (threads or processes) × 100%
-- **Match:** whether the output is identical, pixel for pixel, to the sequential result
-
-## Sample Results
-
-These results are from a 512×512 image with a 3×3 Laplacian kernel, using 4 threads and 4 processes:
-
-| Method     | Schedule   | Time (ms) | Speedup | Efficiency |
-|------------|------------|-----------|---------|------------|
-| Sequential | -          | 9.262     | 1.00    | 100.0%     |
-| OpenMP     | static     | 2.955     | 3.13    | 78.4%      |
-| OpenMP     | static_4   | 3.573     | 2.59    | 64.8%      |
-| OpenMP     | static_16  | 3.627     | 2.55    | 63.9%      |
-| OpenMP     | dynamic_1  | 7.870     | 1.18    | 29.4%      |
-| OpenMP     | dynamic_4  | 5.875     | 1.58    | 39.4%      |
-| OpenMP     | dynamic_16 | 4.099     | 2.26    | 56.5%      |
-| OpenMP     | guided_1   | 3.059     | 3.03    | 75.7%      |
-| OpenMP     | guided_4   | 3.195     | 2.90    | 72.5%      |
-| OpenMP     | guided_16  | 3.357     | 2.76    | 69.0%      |
-| MPI        | -          | 3.304     | 2.80    | 70.1%      |
-
-Every pixel costs the same amount of work, so the load is already balanced. As a result, `static` scheduling performs best. `dynamic` with small chunks performs worst, because the threads spend most of their time requesting new iterations rather than computing. `guided` comes close to `static` because its chunks start large. MPI is slightly slower than OpenMP because it has to gather the results from every process.
-
-Your timings will differ depending on your hardware.
-
-## Configuration
-
-These constants are defined at the top of `main.cpp`:
-
-| Constant      | Default | Description                         |
-|---------------|---------|-------------------------------------|
-| `NUM_THREADS` | 4       | OpenMP thread count                 |
-| `REPETITIONS` | 100     | Runs averaged for each measurement  |
-
-The number of MPI processes is set with `-np` when you launch the program.
+---
 
 ## Project Structure
 
-```
+```text
 .
-├── main.cpp       # Source code
-├── kernel.txt     # Example kernel (sharpen)
+├── Makefile
+├── README.md
+├── Kernel.txt               # Example 5x5 high-pass kernel
+├── include/
+│   ├── benchmark.h          # Timing helpers and table formatting
+│   ├── excel_exporter.h     # Dependency-free Excel (.xlsx) metrics writer
+│   ├── image_utils.h        # Image/kernel I/O, zero-padding, comparison
+│   ├── seq_filter.h         # Sequential module interface
+│   ├── omp_filter.h         # OpenMP module interface + ScheduleConfig
+│   └── mpi_filter.h         # MPI module interface
+├── src/
+│   ├── main.cpp             # CLI parser and module dispatcher
+│   ├── benchmark.cpp
+│   ├── excel_exporter.cpp
+│   ├── image_utils.cpp
+│   ├── seq_filter.cpp
+│   ├── omp_filter.cpp
+│   └── mpi_filter.cpp
 ├── dataset/
-│   └── lena.png   # Default input image
-├── output/        # Generated images (created at runtime)
-└── README.md
+│   ├── lena.png             # Default input image
+│   └── Albert Einstein.jpg
+└── output/                  # Generated per-run outputs & Excel workbooks (created at runtime)
 ```
